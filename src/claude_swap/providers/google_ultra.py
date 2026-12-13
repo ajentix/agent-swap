@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -30,13 +31,19 @@ from .common import (
 )
 
 PROVIDER = "google-ai-ultra"
-CACHE_VERSION = 2
+CACHE_VERSION = 4
 PLAN_NAME = "Ultra"
 SIGN_IN_HINT = "Sign in with omp (/login google-ai-ultra)"
 USAGE_TIMEOUT_S = 20
 ACCOUNTS_TIMEOUT_S = 10
 STATS_TIMEOUT_S = 5
+LOG_LOOKBACK_DAYS = 31
+_USAGE_LOG_MIN_BYTES = 1400
+_UNATTRIBUTED_DENIAL_S = 86400
+_MONTHLY_429_MARKER = "monthly Google AI Ultra allowance in third-party apps"
 _OMP_EXTRA_ENV = frozenset({"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME", "APPDATA", "LOCALAPPDATA"})
+_SESSION_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE: dict[str, tuple[int, int, str | None, tuple[tuple[datetime, str, float], ...]]] = {}
 
 
 def find_omp_binary(user_home: Path | None = None) -> str | None:
@@ -233,37 +240,268 @@ def _local_omp_usage_summary(binary: str, agent_dir: Path) -> str | None:
     return f"omp {reqs} req · {_format_tokens(tokens)} tok"
 
 
-def _monthly_denial(agent_dir: Path, now: datetime) -> datetime | None:
-    """OMP reports the monthly 429 per turn, without identifying the login."""
-    latest = now - timedelta(days=1)
-    denied = False
-    logs = agent_dir.parent / "logs"
-    for day in (latest.date(), now.date()):
-        for path in logs.glob(f"omp.{day}.*.log"):
-            try:
-                if path.stat().st_mtime < latest.timestamp():
+def _session_accounts(agent_dir: Path) -> dict[str, str]:
+    """Map OMP session IDs to google-ai-ultra identity keys via sticky-session cache."""
+    try:
+        uri = (agent_dir / "agent.db").absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+            creds = {
+                cred_id: identity_key
+                for cred_id, identity_key in db.execute(
+                    "SELECT id, identity_key FROM auth_credentials WHERE provider = ?",
+                    (PROVIDER,),
+                )
+                if isinstance(identity_key, str) and identity_key
+            }
+            if not creds:
+                return {}
+            prefix = f"session:sticky:{PROVIDER}:"
+            mapping: dict[str, str] = {}
+            for key, raw_value in db.execute(
+                "SELECT key, value FROM cache WHERE key LIKE ?",
+                (prefix + "%",),
+            ):
+                if not isinstance(key, str) or not isinstance(raw_value, str):
                     continue
-                with path.open("rb") as stream:
-                    for line in stream:
-                        if b"google-ai-ultra" not in line:
-                            continue
-                        try:
-                            event = object_dict(json.loads(line))
-                            when = datetime.fromisoformat(str(event.get("timestamp")))
-                        except (ValueError, RecursionError):
-                            continue
-                        if event.get("provider") != PROVIDER or not when.tzinfo or not latest < when <= now:
-                            continue
-                        if (event.get("message") == "agent turn ended with provider error"
-                                and event.get("errorStatus") == 429
-                                and "monthly Google AI Ultra allowance in third-party apps" in str(event.get("errorMessage"))):
-                            latest, denied = when, True
-                        elif (event.get("message") == "agent_end maintenance routing"
-                              and event.get("stopReason") in ("stop", "toolUse")):
-                            latest, denied = when, False
+                session_id = key[len(prefix):]
+                if not session_id:
+                    continue
+                try:
+                    data = json.loads(raw_value)
+                except ValueError:
+                    continue
+                if isinstance(data, dict):
+                    identity_key = creds.get(data.get("credentialId"))
+                    if identity_key:
+                        mapping[session_id] = identity_key
+            return mapping
+    except (OSError, sqlite3.Error):
+        return {}
+
+
+def _format_spend(usd: float, reqs: int) -> str | None:
+    if reqs <= 0:
+        return None
+    if usd >= 100.0:
+        return f"~${usd:.0f} · {reqs} req"
+    if usd >= 0.05:
+        return f"~${usd:.1f} · {reqs} req"
+    return f"{reqs} req"
+
+
+def _parse_session_file(path: Path) -> tuple[str | None, tuple[tuple[datetime, str, float], ...]]:
+    """Extract session ID and (timestamp, 'ok'|'denied', cost_usd) events for google-ai-ultra."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None, ()
+    key = str(path)
+    with _SESSION_CACHE_LOCK:
+        cached = _SESSION_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2], cached[3]
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None, ()
+    if b"google-ai-ultra" not in data:
+        with _SESSION_CACHE_LOCK:
+            _SESSION_CACHE[key] = (st.st_mtime_ns, st.st_size, None, ())
+        return None, ()
+    stem = path.stem
+    sid = stem.split("_", 1)[1] if "_" in stem else None
+    lines = data.splitlines()
+    if not sid and lines:
+        try:
+            hdr = object_dict(json.loads(lines[0]))
+            raw_id = hdr.get("id")
+            if isinstance(raw_id, str) and raw_id:
+                sid = raw_id
+        except (ValueError, RecursionError):
+            pass
+    events: list[tuple[datetime, str, float]] = []
+    for line in lines:
+        if b"google-ai-ultra" not in line:
+            continue
+        try:
+            row = object_dict(json.loads(line))
+        except (ValueError, RecursionError):
+            continue
+        msg = object_dict(row.get("message")) or row
+        if msg.get("provider") != PROVIDER:
+            continue
+        raw_ts = row.get("timestamp") or msg.get("timestamp")
+        try:
+            when = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        if not when.tzinfo:
+            continue
+        stop = msg.get("stopReason")
+        if stop == "error" and _MONTHLY_429_MARKER in str(msg.get("errorMessage") or ""):
+            events.append((when, "denied", 0.0))
+        elif stop in ("stop", "toolUse"):
+            usage = object_dict(msg.get("usage"))
+            cost = object_dict(usage.get("cost"))
+            total = cost.get("total")
+            usd = float(total) if isinstance(total, (int, float)) and not isinstance(total, bool) and math.isfinite(total) else 0.0
+            events.append((when, "ok", max(0.0, usd)))
+    parsed = tuple(events)
+    with _SESSION_CACHE_LOCK:
+        if len(_SESSION_CACHE) > 2000:
+            _SESSION_CACHE.clear()
+        _SESSION_CACHE[key] = (st.st_mtime_ns, st.st_size, sid, parsed)
+    return sid, parsed
+
+
+def _resolve_session_identity(path: Path, sid: str | None, session_map: dict[str, str]) -> str | None:
+    if sid and sid in session_map:
+        return session_map[sid]
+    for part in reversed(path.parts[:-1]):
+        if "_" in part:
+            cand = part.split("_", 1)[1]
+            if cand in session_map:
+                return session_map[cand]
+    return None
+
+
+def _scan_activity_and_spend(
+    agent_dir: Path,
+    now: datetime,
+) -> tuple[dict[str, tuple[str, datetime]], datetime | None, dict[str, str]]:
+    """Scan OMP logs and session JSONL files for per-account status and API-equivalent spend."""
+    cutoff = now - timedelta(days=LOG_LOOKBACK_DAYS)
+    unattributed_cutoff = now - timedelta(seconds=_UNATTRIBUTED_DENIAL_S)
+    session_map = _session_accounts(agent_dir)
+
+    per_account: dict[str, tuple[str, datetime]] = {}
+    last_denial_by_account: dict[str, datetime] = {}
+    unattributed_latest = unattributed_cutoff
+    unattributed_denied = False
+
+    def record_event(identity_key: str | None, kind: str, when: datetime) -> None:
+        nonlocal unattributed_latest, unattributed_denied
+        if identity_key:
+            if kind == "denied":
+                prev_d = last_denial_by_account.get(identity_key)
+                if prev_d is None or when > prev_d:
+                    last_denial_by_account[identity_key] = when
+            prev = per_account.get(identity_key)
+            if prev is None or when >= prev[1]:
+                per_account[identity_key] = (kind, when)
+        elif when > unattributed_latest:
+            unattributed_latest, unattributed_denied = when, (kind == "denied")
+
+    logs = agent_dir.parent / "logs"
+    if logs.is_dir():
+        candidates: list[tuple[str, int]] = []
+        try:
+            with os.scandir(logs) as entries:
+                for entry in entries:
+                    if not (entry.name.startswith("omp.") and entry.name.endswith(".log")):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime < cutoff.timestamp():
+                        continue
+                    candidates.append((entry.path, st.st_size))
+        except OSError:
+            candidates = []
+
+        skip_poll_logs = len(candidates) > 100
+        for path_str, size in candidates:
+            if skip_poll_logs and size < _USAGE_LOG_MIN_BYTES:
+                continue
+            try:
+                data = Path(path_str).read_bytes()
             except OSError:
                 continue
-    return latest.astimezone(KST) if denied else None
+            if b"google-ai-ultra" not in data:
+                continue
+            if b"agent turn ended with provider error" not in data and b"agent_end maintenance routing" not in data:
+                continue
+            for line in data.splitlines():
+                if b"google-ai-ultra" not in line:
+                    continue
+                try:
+                    event = object_dict(json.loads(line))
+                    when = datetime.fromisoformat(str(event.get("timestamp")))
+                except (ValueError, RecursionError):
+                    continue
+                if event.get("provider") != PROVIDER or not when.tzinfo or not cutoff < when <= now:
+                    continue
+                msg = event.get("message")
+                if (
+                    msg == "agent turn ended with provider error"
+                    and event.get("errorStatus") == 429
+                    and _MONTHLY_429_MARKER in str(event.get("errorMessage"))
+                ):
+                    kind = "denied"
+                elif msg == "agent_end maintenance routing" and event.get("stopReason") in ("stop", "toolUse"):
+                    kind = "ok"
+                else:
+                    continue
+                session_id = event.get("sessionId")
+                identity_key = session_map.get(session_id) if isinstance(session_id, str) else None
+                record_event(identity_key, kind, when)
+
+    # Also inspect session JSONL files: catches fallback/subcall monthly 429s not written
+    # to omp.*.log and attributes API-equivalent spend (including cache reads) per account.
+    session_turns: dict[str, list[tuple[datetime, float]]] = {}
+    sessions_dir = agent_dir / "sessions"
+    if sessions_dir.is_dir():
+        try:
+            for path in sessions_dir.rglob("*.jsonl"):
+                try:
+                    if path.stat().st_mtime < cutoff.timestamp():
+                        continue
+                except OSError:
+                    continue
+                sid, events = _parse_session_file(path)
+                if not events:
+                    continue
+                identity_key = _resolve_session_identity(path, sid, session_map)
+                for when, kind, usd in events:
+                    if not cutoff < when <= now:
+                        continue
+                    record_event(identity_key, kind, when)
+                    if identity_key and kind == "ok":
+                        session_turns.setdefault(identity_key, []).append((when, usd))
+        except OSError:
+            pass
+
+    spend_by_account: dict[str, str] = {}
+    for identity_key, turns in session_turns.items():
+        state = per_account.get(identity_key)
+        last_429 = last_denial_by_account.get(identity_key)
+        if state is not None and state[0] == "ok" and last_429 is not None and state[1] > last_429:
+            cycle_turns = [(w, u) for w, u in turns if w > last_429]
+        else:
+            cycle_turns = turns
+        label = _format_spend(sum(u for _, u in cycle_turns), len(cycle_turns))
+        if label:
+            spend_by_account[identity_key] = label
+
+    per_account_kst = {key: (kind, when.astimezone(KST)) for key, (kind, when) in per_account.items()}
+    unattributed = unattributed_latest.astimezone(KST) if unattributed_denied else None
+    return per_account_kst, unattributed, spend_by_account
+
+
+def _account_activity(agent_dir: Path, now: datetime) -> tuple[dict[str, tuple[str, datetime]], datetime | None]:
+    """Scan OMP logs and sessions for per-account third-party monthly 429s and successful turns."""
+    per_account, unattributed, _spend = _scan_activity_and_spend(agent_dir, now)
+    return per_account, unattributed
+
+
+def _monthly_denial(agent_dir: Path, now: datetime) -> datetime | None:
+    """Latest unattributed 24-hour monthly 429 across OMP logs, if not cleared by a later ok turn."""
+    per_account, unattributed = _account_activity(agent_dir, now)
+    if unattributed is not None:
+        return unattributed
+    denied_times = [when for kind, when in per_account.values() if kind == "denied" and when > now - timedelta(days=1)]
+    return max(denied_times) if denied_times else None
 
 
 def _blocked_logins(agent_dir: Path, now: datetime) -> set[str]:
@@ -289,6 +527,8 @@ def parse_google_ultra_usage(
     local_usage: str | None = None,
     denial: datetime | None = None,
     blocked: set[str] | None = None,
+    activity: dict[str, tuple[str, datetime]] | None = None,
+    spend: dict[str, str] | None = None,
 ) -> list[ProviderAccountQuota]:
     now_dt = datetime.now(KST) if now is None else now.astimezone(KST)
     default_fetched_at = _epoch_seconds(payload.get("generatedAt")) or time.time()
@@ -361,10 +601,33 @@ def parse_google_ultra_usage(
                 )
             )
         else:
-            relogin_note = f"relogin {reset_clock(refresh_ts, now_dt)} KST" if refresh_ts else None
-            meter_note = f"no Google meter yet ({local_usage})" if local_usage else "no Google meter yet"
+            relogin_note = f"OAuth relogin {reset_clock(refresh_ts, now_dt)} KST" if refresh_ts else None
+            acct_spend = None
+            if spend:
+                acct_spend = spend.get(f"account:{account_id}") or (
+                    spend.get(f"email:{email}") if email else None
+                )
+            usage_tag = acct_spend or local_usage
+            meter_note = f"no Google meter yet ({usage_tag})" if usage_tag else "no Google meter yet"
             paused = bool(blocked and (f"account:{account_id}" in blocked or f"email:{email}" in blocked))
-            if denial and (_epoch_seconds(item.get("authorizedAt")) or 0) <= denial.timestamp():
+            account_state = None
+            if activity:
+                account_state = activity.get(f"account:{account_id}") or (
+                    activity.get(f"email:{email}") if email else None
+                )
+            if account_state is not None:
+                kind, when = account_state
+                when_str = reset_clock(when.isoformat(), now_dt)
+                if kind == "denied":
+                    meter_note = (
+                        f"third-party monthly 429 ({when_str} KST · {acct_spend})"
+                        if acct_spend
+                        else f"third-party monthly 429 ({when_str} KST)"
+                    )
+                else:
+                    base_ok = f"no Google meter · last ok {when_str} KST"
+                    meter_note = f"{base_ok} ({usage_tag})" if usage_tag else base_ok
+            elif denial and (_epoch_seconds(item.get("authorizedAt")) or 0) <= denial.timestamp():
                 meter_note = f"OMP third-party limit hit (429) {denial:%m-%d %H:%M} KST"
             rows.append(
                 ProviderAccountQuota(
@@ -423,10 +686,13 @@ def collect_google_ultra(user_home: Path | None = None) -> list[ProviderAccountQ
     without = [a for a in objects(payload.get("accountsWithoutUsage")) if a.get("provider") == PROVIDER]
     local_usage = _local_omp_usage_summary(binary, agent_dir) if not reports and not disabled and len(without) == 1 else None
     now = datetime.now(KST)
+    activity, unattributed_denial, spend = _scan_activity_and_spend(agent_dir, now) if without else ({}, None, {})
     return parse_google_ultra_usage(
         payload, now=now, local_usage=local_usage,
-        denial=_monthly_denial(agent_dir, now) if without else None,
+        denial=unattributed_denial,
         blocked=_blocked_logins(agent_dir, now) if without else None,
+        activity=activity,
+        spend=spend,
     )
 
 

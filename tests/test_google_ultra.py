@@ -189,7 +189,7 @@ def test_accounts_without_usage_valid_and_expired_refresh():
         payload, now=now, local_usage="omp 42 req · 1.2M tok"
     )
     assert pending.status == "unknown" and pending.error is None
-    assert pending.note == "relogin 12-18 12:30 KST"
+    assert pending.note == "OAuth relogin 12-18 12:30 KST"
     assert [(w.name, w.remaining_pct, w.note) for w in pending.windows] == [
         ("Monthly", None, "no Google meter yet (omp 42 req · 1.2M tok)")
     ]
@@ -381,6 +381,7 @@ def test_doctor_offline_and_live_google_ultra(monkeypatch, tmp_path):
         ],
     )
     (live_row,) = doctor.diagnose(("google-ai-ultra",), live=True, root=tmp_path)
+    assert live_row.account == "user@example.com"
     assert live_row.quota_status == "error"
     assert live_row.detail == "re-login needed (omp /login google-ai-ultra)"
     assert "omp login google-ai-ultra" in (live_row.action or "")
@@ -407,7 +408,7 @@ def test_external_watch_hides_unconfigured_and_renders_configured_and_omp_coding
             "google-ai-ultra",
             "user@example.com",
             plan="Ultra",
-            note="relogin 12-18 01:15 KST",
+            note="OAuth relogin 12-18 01:15 KST",
             windows=(common.QuotaWindow("Monthly", None, None, note="no Google meter yet"),),
             fetched_at=1796920586.0,
         ),
@@ -424,7 +425,7 @@ def test_external_watch_hides_unconfigured_and_renders_configured_and_omp_coding
         "user@example.com",
         "Ultra",
         "Ultra",
-        "relogin 12-18 01:15 KST",
+        "OAuth relogin 12-18 01:15 KST",
         "",
         False,
     )
@@ -435,7 +436,8 @@ def test_external_watch_hides_unconfigured_and_renders_configured_and_omp_coding
     assert "⚠" not in rendered
     assert "Ultra Monthly" in rendered
     assert "no Google meter yet" in rendered
-    assert "relogin 12-18 01:15 KST" in rendered
+    assert "OAuth relogin 12-18 01:15 KST" in rendered
+    assert "Ultra OAuth relogin" not in rendered
     (k_acc,) = external.fetch(plans, force=True)
     assert k_acc.account == "kimi-coding"
     assert [(w.name, w.used_pct) for w in k_acc.windows] == [("Kimi 7d", 10.0)]
@@ -504,3 +506,235 @@ def test_watch_refreshes_both_legacy_google_caches_once(tmp_path, monkeypatch):
         assert "429" in external.fetch(source)[0].windows[0].note
         assert quota.collect_quota((source.name,))[0].status == "blocked"
     assert calls == [tmp_path]
+
+
+def test_per_account_activity_separates_success_from_older_monthly_429(tmp_path):
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    db = sqlite3.connect(agent / "agent.db")
+    db.executescript('''
+        CREATE TABLE auth_credentials(id, provider, identity_key);
+        CREATE TABLE cache(key, value);
+        INSERT INTO auth_credentials VALUES(1, 'google-ai-ultra', 'account:111');
+        INSERT INTO auth_credentials VALUES(2, 'google-ai-ultra', 'account:222');
+        INSERT INTO cache VALUES('session:sticky:google-ai-ultra:sess-a', '{"credentialId": 1}');
+        INSERT INTO cache VALUES('session:sticky:google-ai-ultra:sess-b', '{"credentialId": 2}');
+    ''')
+    db.close()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    now = datetime.fromisoformat("2026-12-13T16:40:00+09:00")
+    old_denial = datetime.fromisoformat("2026-12-11T18:42:00+09:00")
+    recent_ok = datetime.fromisoformat("2026-12-13T16:34:00+09:00")
+
+    log1 = logs / "omp.2026-12-11.10.log"
+    log1.write_text("\n".join([
+        json.dumps(dict(
+            timestamp=old_denial.isoformat(), provider=google_ultra.PROVIDER, sessionId="sess-a",
+            message="agent turn ended with provider error", errorStatus=429,
+            errorMessage="You've reached your monthly Google AI Ultra allowance in third-party apps.",
+        )),
+        json.dumps(dict(
+            timestamp=old_denial.isoformat(), provider=google_ultra.PROVIDER, sessionId="sess-b",
+            message="agent turn ended with provider error", errorStatus=429,
+            errorMessage="You've reached your monthly Google AI Ultra allowance in third-party apps.",
+        )),
+    ]), encoding="utf-8")
+    os.utime(log1, (old_denial.timestamp(), old_denial.timestamp()))
+
+    log2 = logs / "omp.2026-12-13.20.log"
+    log2.write_text(json.dumps(dict(
+        timestamp=recent_ok.isoformat(), provider=google_ultra.PROVIDER, sessionId="sess-a",
+        message="agent_end maintenance routing", stopReason="stop",
+    )), encoding="utf-8")
+    os.utime(log2, (recent_ok.timestamp(), recent_ok.timestamp()))
+
+    activity, unattributed = google_ultra._account_activity(agent, now)
+    assert unattributed is None
+    assert activity["account:111"][0] == "ok"
+    assert activity["account:222"][0] == "denied"
+
+    payload = {"accountsWithoutUsage": [
+        {"provider": google_ultra.PROVIDER, "email": "a@example.com", "accountId": "111"},
+        {"provider": google_ultra.PROVIDER, "email": "b@example.com", "accountId": "222"},
+    ]}
+    a, b = google_ultra.parse_google_ultra_usage(payload, now=now, activity=activity)
+    assert a.windows[0].note == "no Google meter · last ok 16:34 KST"
+    assert b.windows[0].note == "third-party monthly 429 (12-11 18:42 KST)"
+
+
+def test_agy_disabled_5h_reason_and_edge_percentage_rounding():
+    from claude_swap.providers import agy, view
+    from claude_swap.tui import widgets
+
+    parsed = agy.parse_agy({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"window": "weekly", "remainingFraction": 0.00468, "resetTime": "2026-12-14T11:47:47Z"},
+                            {"window": "5h", "remainingFraction": 0.99985, "resetTime": "2026-12-13T11:19:12Z"},
+                        ],
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"window": "weekly", "remainingFraction": 0.0, "resetTime": "2026-12-14T15:14:02Z"},
+                            {
+                                "window": "5h",
+                                "disabled": True,
+                                "description": "You have hit your weekly limit, the 5-hour limit does not currently apply.",
+                            },
+                        ],
+                    },
+                ]
+            },
+        },
+    })
+    by_name = {w.name: w for w in parsed}
+    assert by_name["Claude and GPT 5h"].note == "7d exhausted"
+
+    now_dt = datetime(2026, 12, 13, 16, 40, tzinfo=common.KST)
+    assert common.quota_cells(by_name["Claude and GPT 5h"], now_dt)[0] == "disabled (7d exhausted)"
+    assert common.quota_cells(by_name["Gemini 5h"], now_dt)[0].endswith("99.9%")
+    assert common.quota_cells(by_name["Gemini 7d"], now_dt)[0].endswith("0.5%")
+
+    assert common.used_percent(0.468) == 99.5
+    assert common.used_percent(99.985) == 0.1
+    assert common.format_used_pct(99.5) == "99%"
+    assert common.format_used_pct(0.1) == "<1%"
+    assert common.format_used_pct(0.0) == "0%"
+    assert common.format_used_pct(100.0) == "100%"
+
+    line_7d = view._window_line("agy", by_name["Gemini 7d"], 10, None, None, now_dt.timestamp(), None, view._palette()).plain
+    line_5h = view._window_line("agy", by_name["Gemini 5h"], 10, None, None, now_dt.timestamp(), None, view._palette()).plain
+    line_dis = view._window_line("agy", by_name["Claude and GPT 5h"], 10, None, None, now_dt.timestamp(), None, view._palette()).plain
+    assert " 99%" in line_7d and "100%" not in line_7d
+    assert " <1%" in line_5h
+    assert "blocked (7d exhausted)" in line_dis
+
+    bar_99 = widgets.usage_bar("Gemini 7d", 99.5, None, 10).plain
+    bar_tiny = widgets.usage_bar("Gemini 5h", 0.1, None, 10).plain
+    assert " 99%" in bar_99 and "100%" not in bar_99
+    assert " <1%" in bar_tiny
+
+
+def test_doctor_google_ultra_maps_cached_email_and_live_notes(monkeypatch, tmp_path):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    (tmp_path / ".omp" / "agent").mkdir(parents=True)
+    monkeypatch.setattr(google_ultra, "find_omp_binary", lambda _h=None: "/fake/omp")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: _completed(
+            stdout=json.dumps({"accounts": [{"provider": "google-ai-ultra", "identityKey": "account:10279999"}]})
+        ),
+    )
+    common.write_json(
+        tmp_path / "quota_cache.json",
+        {
+            "google-ai-ultra": {
+                "rows": [
+                    {
+                        "provider": "google-ai-ultra",
+                        "account": "cached@example.com",
+                        "login_ref": "10279999",
+                        "note": "OAuth relogin 12-18 01:15 KST",
+                    }
+                ]
+            }
+        },
+    )
+    (offline,) = doctor.diagnose(("google-ai-ultra",), live=False, root=tmp_path)
+    assert offline.account == "cached@example.com"
+    assert offline.detail == "OAuth relogin 12-18 01:15 KST"
+
+    monkeypatch.setattr(
+        doctor,
+        "collect_quota",
+        lambda *_a, **_kw: [
+            common.ProviderAccountQuota(
+                "google-ai-ultra",
+                "live@example.com",
+                status="unknown",
+                note="OAuth relogin 12-18 01:15 KST",
+                windows=(common.QuotaWindow("Monthly", None, None, note="third-party monthly 429 (12-12 04:17 KST)"),),
+                login_ref="10279999",
+            )
+        ],
+    )
+    (live_row,) = doctor.diagnose(("google-ai-ultra",), live=True, root=tmp_path)
+    assert live_row.account == "live@example.com"
+    assert live_row.detail == "OAuth relogin 12-18 01:15 KST · third-party monthly 429 (12-12 04:17 KST)"
+
+
+def test_session_jsonl_fallback_429_and_per_account_cycle_spend(tmp_path):
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    db = sqlite3.connect(agent / "agent.db")
+    db.executescript('''
+        CREATE TABLE auth_credentials(id, provider, identity_key);
+        CREATE TABLE cache(key, value);
+        INSERT INTO auth_credentials VALUES(1, 'google-ai-ultra', 'account:111');
+        INSERT INTO auth_credentials VALUES(2, 'google-ai-ultra', 'account:222');
+        INSERT INTO cache VALUES('session:sticky:google-ai-ultra:sess-a', '{"credentialId": 1}');
+        INSERT INTO cache VALUES('session:sticky:google-ai-ultra:sess-b', '{"credentialId": 2}');
+    ''')
+    db.close()
+    now = datetime.fromisoformat("2026-12-13T18:00:00+09:00")
+    sessions = agent / "sessions" / "-proj"
+    sub_dir = sessions / "2026-12-11T09-00-00Z_sess-a"
+    sub_dir.mkdir(parents=True)
+
+    # Account 1: $150 pre-429 (main + subagent), 429 at 12-11 18:42, then $9.2 post-recovery at 12-13 16:30
+    main_a = sessions / "2026-12-11T09-00-00Z_sess-a.jsonl"
+    main_a.write_text("\n".join([
+        json.dumps({"timestamp": "2026-12-11T09:00:00Z", "message": {
+            "provider": "google-ai-ultra", "stopReason": "stop", "usage": {"cost": {"total": 100.0}},
+        }}),
+        json.dumps({"timestamp": "2026-12-11T09:42:00Z", "message": {
+            "provider": "google-ai-ultra", "stopReason": "error",
+            "errorMessage": "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+        }}),
+        json.dumps({"timestamp": "2026-12-13T07:30:00Z", "message": {
+            "provider": "google-ai-ultra", "stopReason": "toolUse", "usage": {"cost": {"total": 9.2}},
+        }}),
+    ]), encoding="utf-8")
+    sub_a = sub_dir / "worker.jsonl"
+    sub_a.write_text(json.dumps({"timestamp": "2026-12-11T09:10:00Z", "message": {
+        "provider": "google-ai-ultra", "stopReason": "stop", "usage": {"cost": {"total": 50.0}},
+    }}), encoding="utf-8")
+
+    # Account 2: $217.5 before hitting fallback 429 in session jsonl only (no omp.*.log at all)
+    main_b = sessions / "2026-12-11T09-00-00Z_sess-b.jsonl"
+    main_b.write_text("\n".join([
+        json.dumps({"timestamp": "2026-12-11T09:00:00Z", "message": {
+            "provider": "google-ai-ultra", "stopReason": "stop", "usage": {"cost": {"total": 217.5}},
+        }}),
+        json.dumps({"timestamp": "2026-12-13T05:30:00Z", "message": {
+            "provider": "google-ai-ultra", "stopReason": "error",
+            "errorMessage": "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+        }}),
+    ]), encoding="utf-8")
+
+    for p in (main_a, sub_a, main_b):
+        os.utime(p, (now.timestamp(), now.timestamp()))
+
+    activity, unattributed, spend = google_ultra._scan_activity_and_spend(agent, now)
+    assert unattributed is None
+    assert activity["account:111"][0] == "ok"
+    assert activity["account:222"][0] == "denied"
+    assert spend["account:111"] == "~$9.2 · 1 req"
+    assert spend["account:222"] == "~$218 · 1 req"
+
+    payload = {"accountsWithoutUsage": [
+        {"provider": google_ultra.PROVIDER, "email": "a@example.com", "accountId": "111"},
+        {"provider": google_ultra.PROVIDER, "email": "b@example.com", "accountId": "222"},
+    ]}
+    a, b = google_ultra.parse_google_ultra_usage(payload, now=now, activity=activity, spend=spend)
+    assert a.windows[0].note == "no Google meter · last ok 16:30 KST (~$9.2 · 1 req)"
+    assert b.windows[0].note == "third-party monthly 429 (14:30 KST · ~$218 · 1 req)"

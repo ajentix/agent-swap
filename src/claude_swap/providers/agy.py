@@ -335,9 +335,26 @@ def parse_agy(data: dict) -> tuple:
             reset = bucket.get("reset_time", bucket.get("resetTime"))
             if isinstance(fraction, (int, float)) and fraction >= 1:
                 reset = None
+            disabled = bucket.get("disabled") is True
+            note = None
+            if disabled:
+                bucket_desc = str(bucket.get("description") or "").lower()
+                if "weekly limit" in bucket_desc or "7d" in bucket_desc:
+                    note = "7d exhausted"
             windows.append(
-                window(f"{family} {period}", fraction, reset, scale=100, disabled=bucket.get("disabled") is True)
+                window(f"{family} {period}", fraction, reset, scale=100, disabled=disabled, note=note)
             )
+    exhausted_weekly = {
+        item.name[:-3]
+        for item in windows
+        if item.name.endswith(" 7d") and item.remaining_pct is not None and item.remaining_pct <= 0
+    }
+    windows = [
+        replace(item, note="7d exhausted")
+        if item.disabled and item.note is None and item.name.endswith(" 5h") and item.name[:-3] in exhausted_weekly
+        else item
+        for item in windows
+    ]
     if not any(item.remaining_pct is not None or item.disabled for item in windows):
         raise ProviderError("Antigravity returned no quota windows")
     return tuple(windows)

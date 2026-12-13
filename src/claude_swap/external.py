@@ -70,8 +70,14 @@ class Source:
 
 
 BUILTIN = (
-    Source("agy", title="Antigravity", every=300, timeout=240, providers=("agy",)),
-    Source("google-ai-ultra", title="Google AI Ultra (omp)", label="Ultra", every=120, providers=("google-ai-ultra",)),
+    Source("agy", title="Antigravity (5h/7d)", every=300, timeout=240, providers=("agy",)),
+    Source(
+        "google-ai-ultra",
+        title="Google AI Ultra (omp · 3rd-party monthly)",
+        label="Ultra",
+        every=120,
+        providers=("google-ai-ultra",),
+    ),
     Source("codex", title="Codex", label="Codex", providers=("codex",)),
     Source("plans", title="Coding plans", providers=("kimi-coding", "zai-glm", "opencode-go")),
 )
@@ -507,6 +513,7 @@ def _provider_metadata(provider: str) -> tuple[dict[str, str], dict]:
 
 def _builtin_rows(source: Source, force: bool) -> list[dict]:
     from claude_swap.providers.codex_policy import Policy
+    from claude_swap.providers.common import used_percent
     from claude_swap.providers.quota import SWITCHERS, collect_quota
 
     meta_cache: dict[str, tuple[dict[str, str], dict]] = {}
@@ -558,9 +565,9 @@ def _builtin_rows(source: Source, force: bool) -> list[dict]:
             "switchable": bool(row.switchable),
             "windows": [{
                 "name": " ".join(x for x in (product, w.name.replace("Claude and GPT", "Claude")) if x),
-                "used_pct": None if w.disabled or w.remaining_pct is None else round(100 - w.remaining_pct, 1),
+                "used_pct": None if w.disabled or w.remaining_pct is None else used_percent(w.remaining_pct),
                 "resets_at": w.resets_at,
-                "note": "blocked" if w.disabled else (w.note or ""),
+                "note": (f"blocked ({w.note})" if w.note else "blocked") if w.disabled else (w.note or ""),
             } for w in sorted(row.windows, key=_window_order)],
         })
     return rows

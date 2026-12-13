@@ -10,7 +10,7 @@ from claude_swap import oauth
 
 from .api import CODING_ENDPOINTS, _credential, coding_plan_config
 from .codex_policy import Policy, load_policies
-from .common import ProviderError, display_text, home, jwt_claims, object_dict, timestamp
+from .common import ProviderError, display_text, home, jwt_claims, object_dict, objects, read_json, timestamp
 from .google_ultra import PROVIDER as GOOGLE_ULTRA_PROVIDER, list_google_ultra_accounts
 from .quota import PROVIDERS, SWITCHERS, collect_quota
 
@@ -137,7 +137,22 @@ def _native_checks(provider: str, root: Path) -> list[Check]:
     return rows
 
 
-def _google_ultra_checks(user_home: Path | None = None) -> list[Check]:
+def _cached_google_ultra_meta(root: Path) -> dict[str, tuple[str, str | None]]:
+    try:
+        cache = read_json(root / "quota_cache.json") or {}
+    except (OSError, ValueError):
+        return {}
+    entry = object_dict(cache.get(GOOGLE_ULTRA_PROVIDER))
+    meta: dict[str, tuple[str, str | None]] = {}
+    for row in objects(entry.get("rows")):
+        ref = display_text(row.get("login_ref"))
+        account = display_text(row.get("account"))
+        if ref and account and account != "-":
+            meta[ref] = (account, display_text(row.get("note")))
+    return meta
+
+
+def _google_ultra_checks(root: Path, *, use_cache: bool = True, user_home: Path | None = None) -> list[Check]:
     accounts, error, state = list_google_ultra_accounts(user_home=user_home)
     if state == "unconfigured":
         return []
@@ -154,7 +169,16 @@ def _google_ultra_checks(user_home: Path | None = None) -> list[Check]:
                 detail=error,
             )
         ]
-    return [Check(GOOGLE_ULTRA_PROVIDER, label, "omp", "configured") for label in accounts]
+    cached = _cached_google_ultra_meta(root) if use_cache else {}
+    checks: list[Check] = []
+    for label in accounts:
+        mapped = cached.get(label)
+        if mapped is not None:
+            account_label, note = mapped
+            checks.append(Check(GOOGLE_ULTRA_PROVIDER, account_label, "omp", "configured", detail=note))
+        else:
+            checks.append(Check(GOOGLE_ULTRA_PROVIDER, label, "omp", "configured"))
+    return checks
 
 
 def _coding_checks(provider: str, root: Path) -> list[Check]:
@@ -184,7 +208,7 @@ def diagnose(providers=PROVIDERS, *, live: bool = False, root: Path | None = Non
             if provider == "claude":
                 rows = _claude_checks()
             elif provider == GOOGLE_ULTRA_PROVIDER:
-                rows = _google_ultra_checks()
+                rows = _google_ultra_checks(root, use_cache=not live)
             elif provider in SWITCHERS:
                 rows = _native_checks(provider, root)
             else:
@@ -203,6 +227,10 @@ def diagnose(providers=PROVIDERS, *, live: bool = False, root: Path | None = Non
         if reading is None:
             reading = by_ref.get((row.provider, row.account))
         if reading is None or row.status in {"cli-missing", "error"}:
+            if row.provider == GOOGLE_ULTRA_PROVIDER and row.status == "configured":
+                mapped = _cached_google_ultra_meta(root).get(row.account)
+                if mapped is not None:
+                    row = replace(row, account=mapped[0], detail=row.detail or mapped[1])
             checked.append(row)
             continue
         action = row.action
@@ -210,8 +238,15 @@ def diagnose(providers=PROVIDERS, *, live: bool = False, root: Path | None = Non
             action = _SIGN_IN[row.provider] if reading.http_status == 401 else "Verify subscription access for this login"
         elif reading.status == "error" and (reading.error or "").startswith("re-login needed"):
             action = _SIGN_IN[row.provider]
-        detail = reading.error or row.detail
-        checked.append(replace(row, quota_status=reading.status, detail=detail, action=action))
+        account = reading.account if row.provider == GOOGLE_ULTRA_PROVIDER and reading.account != "-" else row.account
+        if reading.error:
+            detail = reading.error
+        elif row.provider == GOOGLE_ULTRA_PROVIDER:
+            parts = [p for p in (reading.note, *(w.note for w in reading.windows if w.note)) if p]
+            detail = " · ".join(parts) if parts else row.detail
+        else:
+            detail = row.detail
+        checked.append(replace(row, account=account, quota_status=reading.status, detail=detail, action=action))
     return checked
 
 

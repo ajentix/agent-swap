@@ -136,7 +136,7 @@ def timestamp(value: object) -> str | None:
 
 
 def window(name: str, value: object, reset: object = None, *, offset: float = 0,
-           scale: float = 1, disabled: bool = False) -> QuotaWindow:
+           scale: float = 1, disabled: bool = False, note: str | None = None) -> QuotaWindow:
     remaining = None
     if value is not None and not isinstance(value, bool):
         try:
@@ -145,7 +145,31 @@ def window(name: str, value: object, reset: object = None, *, offset: float = 0,
                 remaining = min(100.0, max(0.0, pct))
         except (OverflowError, TypeError, ValueError):
             pass
-    return QuotaWindow(name, remaining, timestamp(reset), disabled)
+    return QuotaWindow(name, remaining, timestamp(reset), disabled, note)
+
+
+def used_percent(remaining_pct: float | None) -> float | None:
+    if remaining_pct is None:
+        return None
+    used = 100.0 - remaining_pct
+    if used <= 0.0:
+        return 0.0
+    if used >= 100.0:
+        return 100.0
+    rounded = round(used, 1)
+    if rounded <= 0.0:
+        return 0.1
+    if rounded >= 100.0:
+        return 99.9
+    return rounded
+
+
+def format_used_pct(pct: float) -> str:
+    if 0.0 < pct < 0.5:
+        return "<1%"
+    if pct < 100.0:
+        return f"{min(99, round(pct)):.0f}%"
+    return f"{pct:.0f}%"
 
 
 def reset_clock(value: str | None, now: datetime) -> str:
@@ -157,12 +181,16 @@ def reset_clock(value: str | None, now: datetime) -> str:
 
 def quota_cells(item: QuotaWindow, now: datetime) -> tuple[str, str]:
     if item.disabled:
-        remaining = "disabled"
+        remaining = f"disabled ({item.note})" if item.note else "disabled"
     elif item.remaining_pct is None:
         remaining = item.note or "unavailable"
     else:
-        blocks = round(item.remaining_pct / 10)
-        remaining = f"{'█' * blocks}{'░' * (10 - blocks)} {item.remaining_pct:5.1f}%"
+        shown = item.remaining_pct
+        if 0.0 < shown < 100.0:
+            rounded = round(shown, 1)
+            shown = 99.9 if rounded >= 100.0 else (0.1 if rounded <= 0.0 else rounded)
+        blocks = round(shown / 10)
+        remaining = f"{'█' * blocks}{'░' * (10 - blocks)} {shown:5.1f}%"
     return remaining, reset_clock(item.resets_at, now)
 
 

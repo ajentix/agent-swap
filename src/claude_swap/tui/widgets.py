@@ -20,7 +20,7 @@ from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.printer import format_age
-from claude_swap.providers.common import KST, reset_clock, timestamp
+from claude_swap.providers.common import KST, format_used_pct, reset_clock, timestamp
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
 from claude_swap.tui import data
@@ -48,7 +48,7 @@ def usage_bar(
         text.append("  usage unknown", style=palette.muted)
     else:
         color = palette.severity(pct)
-        text.append(f" {pct:3.0f}%", style=f"{color} dim" if stale else color)
+        text.append(f" {format_used_pct(pct):>4}", style=f"{color} dim" if stale else color)
     if suffix:
         text.append(f"  {suffix}", style=palette.muted)
     return text
@@ -420,7 +420,7 @@ def mini_account_text(
         pct = float(window["pct"])
         color = palette.severity(pct)
         text.append(f"{label} ", style=palette.muted)
-        text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
+        text.append(format_used_pct(pct), style=f"{color} dim" if stale else color)
         if pct >= 100:
             reset = data.reset_text(window, now)
             if reset:
@@ -770,7 +770,12 @@ def ext_header_bits(acc: "ExternalAccount", prefix: str, *, palette: Palette = P
         named = plan if plan.casefold().startswith(product.casefold()) else f"{product} {plan}"
         text.append(f"   · {named}", style=palette.muted)
     if acc.note:
-        text.append(f"   · {product} {acc.note}", style=palette.muted)
+        noted = (
+            acc.note
+            if acc.note.casefold().startswith((product.casefold(), "oauth "))
+            else f"{product} {acc.note}"
+        )
+        text.append(f"   · {noted}", style=palette.muted)
     return text
 
 

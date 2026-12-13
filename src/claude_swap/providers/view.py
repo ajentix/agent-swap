@@ -13,7 +13,19 @@ from claude_swap.usage_bars import BAR_MAX, BAR_MIN, Palette, bar_cells
 from .accounts import Account
 from .codex_auto import earliest_reset, left
 from .codex_policy import NAMES, Policy
-from .common import KST, ProviderAccountQuota, QuotaWindow, ResetCredits, quota_cells, quota_status, reset_clock, reset_credit_cells, timestamp
+from .common import (
+    KST,
+    ProviderAccountQuota,
+    QuotaWindow,
+    ResetCredits,
+    format_used_pct,
+    quota_cells,
+    quota_status,
+    reset_clock,
+    reset_credit_cells,
+    timestamp,
+    used_percent,
+)
 from .quota import quota_payload
 
 
@@ -56,7 +68,7 @@ def _format_duration(seconds: float) -> str:
 
 def _window_reset_suffix(item: QuotaWindow, used_pct: float | None, now: float, fetched_at: float | None) -> tuple[str, bool]:
     if item.disabled:
-        return "blocked", False
+        return (f"blocked ({item.note})", False) if item.note else ("blocked", False)
     if used_pct is None:
         return "unavailable", False
     if item.resets_at:
@@ -139,7 +151,7 @@ def _window_line(
     palette: Palette,
 ) -> Text:
     label = _display_window_name(provider, item)
-    used_pct = None if item.disabled or item.remaining_pct is None else round(100.0 - item.remaining_pct, 1)
+    used_pct = None if item.disabled or item.remaining_pct is None else used_percent(item.remaining_pct)
     suffix, passed = _window_reset_suffix(item, used_pct, now, fetched_at)
     shown_pct = None if passed else used_pct
     text = Text()
@@ -150,9 +162,9 @@ def _window_line(
     if shown_pct is None:
         text.append(f"{'?' if passed else '-':>4}", style=palette.muted)
     else:
-        text.append(f"{shown_pct:3.0f}%", style=palette.severity(shown_pct))
+        text.append(f"{format_used_pct(shown_pct):>4}", style=palette.severity(shown_pct))
     if suffix:
-        style = palette.sev_crit if "(!)" in suffix or suffix == "blocked" else palette.muted
+        style = palette.sev_crit if "(!)" in suffix or suffix.startswith("blocked") else palette.muted
         text.append(f"   {suffix}", style=style)
     return text
 
@@ -376,6 +388,12 @@ def print_provider_status(
         print(f"  {printer.dimmed(f'Running {provider} sessions:')} {len(sessions)}")
 
 
+_PROVIDER_POOL_HINTS = {
+    "agy": "Antigravity 5h/7d weekly pool",
+    "google-ai-ultra": "OMP 3rd-party monthly pool · separate from agy 5h/7d",
+}
+
+
 def print_quota_rows(
     rows: list[ProviderAccountQuota],
     json_output: bool,
@@ -396,7 +414,10 @@ def print_quota_rows(
         if row.provider != last_provider:
             if last_provider is not None:
                 print()
-            print(printer.bolded(row.provider))
+            heading = Text(row.provider, style="bold")
+            if hint := _PROVIDER_POOL_HINTS.get(row.provider):
+                heading.append(f"  ({hint})", style=palette.muted)
+            print(list_view.to_ansi(heading))
             last_provider = row.provider
         aliases, policies = metadata.get(row.provider, ({}, {}))
         alias = aliases.get(row.login_ref or "", "")
