@@ -144,7 +144,7 @@ Coding-plan rows are usage-only. HTTP errors appear in the affected row.
 On Windows, install over the existing `cswap` tool from PowerShell and check the three plans together:
 
 ```powershell
-uv tool install --force 'git+https://github.com/ajentix/claude-swap.git@main'
+uv tool install --force 'git+https://github.com/ajentix/agent-swap.git@main'
 cswap quota --refresh --provider kimi-coding --provider zai-glm --provider opencode-go
 ```
 
