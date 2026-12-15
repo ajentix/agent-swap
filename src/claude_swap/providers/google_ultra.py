@@ -11,8 +11,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -31,7 +32,7 @@ from .common import (
 )
 
 PROVIDER = "google-ai-ultra"
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 PLAN_NAME = "Ultra"
 SIGN_IN_HINT = "Sign in with omp (/login google-ai-ultra)"
 USAGE_TIMEOUT_S = 20
@@ -117,6 +118,14 @@ def _fraction_pct(amount: dict) -> float | None:
     return None
 
 
+def _normalize_window_label(item: dict, win: dict) -> str:
+    raw_label = display_text(item.get("label")) or display_text(item.get("id")) or "Allowance"
+    item_id = str(item.get("id") or "").strip().casefold()
+    if item_id == "monthly" or raw_label.casefold() in ("monthly", "monthly allowance"):
+        return "Monthly"
+    return raw_label
+
+
 def _parse_windows(limits: list[dict]) -> tuple[QuotaWindow, ...]:
     parsed: list[tuple[str, float | None, str | None, bool]] = []
     for item in limits:
@@ -124,8 +133,8 @@ def _parse_windows(limits: list[dict]) -> tuple[QuotaWindow, ...]:
         win = object_dict(item.get("window"))
         remaining_pct = _fraction_pct(amount)
         resets_at = timestamp(win.get("resetsAt"))
-        disabled = item.get("status") == "exhausted" and (remaining_pct is None or remaining_pct <= 0)
-        label = display_text(item.get("label")) or display_text(item.get("id")) or "Allowance"
+        disabled = item.get("status") == "exhausted" and remaining_pct is None
+        label = _normalize_window_label(item, win)
         parsed.append((label, remaining_pct, resets_at, disabled))
     if not parsed:
         return ()
@@ -504,20 +513,65 @@ def _monthly_denial(agent_dir: Path, now: datetime) -> datetime | None:
     return max(denied_times) if denied_times else None
 
 
-def _blocked_logins(agent_dir: Path, now: datetime) -> set[str]:
-    """Read only identities with an active, provider-wide OMP cooldown."""
+def _blocked_login_deadlines(agent_dir: Path, now: datetime) -> dict[str, float]:
+    """Read identities with an active, provider-wide OMP cooldown and their expiry epoch seconds."""
     try:
         uri = (agent_dir / "agent.db").absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
-            return {key for (key,) in db.execute(
-                """SELECT a.identity_key FROM auth_credential_blocks b
+            deadlines: dict[str, float] = {}
+            for key, until_ms in db.execute(
+                """SELECT a.identity_key, MAX(b.blocked_until_ms) FROM auth_credential_blocks b
                    JOIN auth_credentials a ON a.id = b.credential_id
                    WHERE a.provider = ? AND b.provider_key = ? AND b.block_scope = ''
-                   AND b.blocked_until_ms > ?""",
+                   AND b.blocked_until_ms > ?
+                   GROUP BY a.identity_key""",
                 (PROVIDER, PROVIDER + ":oauth", now.timestamp() * 1000),
-            )}
+            ):
+                if isinstance(key, str) and key:
+                    epoch = _epoch_seconds(until_ms)
+                    if epoch is not None:
+                        deadlines[key] = epoch
+            return deadlines
     except (OSError, sqlite3.Error):
-        return set()
+        return {}
+
+
+def _blocked_logins(agent_dir: Path, now: datetime) -> set[str]:
+    """Read only identities with an active, provider-wide OMP cooldown."""
+    return set(_blocked_login_deadlines(agent_dir, now))
+
+
+def _blocked_state(
+    blocked: Collection[str] | Mapping[str, float] | None,
+    account_id: str | None,
+    email: str | None,
+) -> tuple[bool, float | None]:
+    if not blocked:
+        return False, None
+    keys = [
+        k
+        for k in (
+            f"account:{account_id}" if account_id else None,
+            f"email:{email}" if email else None,
+        )
+        if k
+    ]
+    if isinstance(blocked, Mapping):
+        for key in keys:
+            if key in blocked:
+                return True, _epoch_seconds(blocked[key])
+        return False, None
+    for key in keys:
+        if key in blocked:
+            return True, None
+    return False, None
+
+
+def _cooldown_message(until_s: float | None, now_dt: datetime) -> str:
+    if until_s is None:
+        return "OMP cooldown"
+    clock = reset_clock(timestamp(until_s), now_dt)
+    return f"OMP cooldown until {clock} KST" if clock != "-" else "OMP cooldown"
 
 
 def parse_google_ultra_usage(
@@ -526,7 +580,7 @@ def parse_google_ultra_usage(
     now: datetime | None = None,
     local_usage: str | None = None,
     denial: datetime | None = None,
-    blocked: set[str] | None = None,
+    blocked: Collection[str] | Mapping[str, float] | None = None,
     activity: dict[str, tuple[str, datetime]] | None = None,
     spend: dict[str, str] | None = None,
 ) -> list[ProviderAccountQuota]:
@@ -545,13 +599,25 @@ def parse_google_ultra_usage(
         _mark_seen(label, email, account_id, seen_ids, seen_labels)
         fetched_at = _epoch_seconds(report.get("fetchedAt")) or default_fetched_at
         windows = _parse_windows(objects(report.get("limits")))
+        paused, paused_until = _blocked_state(blocked, account_id, email)
+        has_quota = not windows or any(
+            w.remaining_pct is not None and w.remaining_pct > 0.0 and not w.disabled for w in windows
+        )
+        if paused and has_quota:
+            status = "blocked"
+            error = _cooldown_message(paused_until, now_dt)
+            windows = tuple(replace(w, note=w.note or "OMP cooldown") for w in windows)
+        else:
+            status = "ok"
+            error = None
         rows.append(
             ProviderAccountQuota(
                 PROVIDER,
                 label,
                 plan=PLAN_NAME,
                 windows=windows,
-                status="ok",
+                status=status,
+                error=error,
                 fetched_at=fetched_at,
                 login_ref=account_id,
             )
@@ -609,7 +675,7 @@ def parse_google_ultra_usage(
                 )
             usage_tag = acct_spend or local_usage
             meter_note = f"no Google meter yet ({usage_tag})" if usage_tag else "no Google meter yet"
-            paused = bool(blocked and (f"account:{account_id}" in blocked or f"email:{email}" in blocked))
+            paused, paused_until = _blocked_state(blocked, account_id, email)
             account_state = None
             if activity:
                 account_state = activity.get(f"account:{account_id}") or (
@@ -636,7 +702,7 @@ def parse_google_ultra_usage(
                     plan=PLAN_NAME,
                     windows=(QuotaWindow("Monthly", None, None, note=meter_note),),
                     status="blocked" if paused else "unknown",
-                    error="OMP cooldown" if paused else None,
+                    error=_cooldown_message(paused_until, now_dt) if paused else None,
                     note=relogin_note,
                     fetched_at=default_fetched_at,
                     login_ref=account_id,
@@ -687,10 +753,11 @@ def collect_google_ultra(user_home: Path | None = None) -> list[ProviderAccountQ
     local_usage = _local_omp_usage_summary(binary, agent_dir) if not reports and not disabled and len(without) == 1 else None
     now = datetime.now(KST)
     activity, unattributed_denial, spend = _scan_activity_and_spend(agent_dir, now) if without else ({}, None, {})
+    blocked = _blocked_login_deadlines(agent_dir, now) if (reports or without) else None
     return parse_google_ultra_usage(
         payload, now=now, local_usage=local_usage,
         denial=unattributed_denial,
-        blocked=_blocked_logins(agent_dir, now) if without else None,
+        blocked=blocked,
         activity=activity,
         spend=spend,
     )

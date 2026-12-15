@@ -686,7 +686,24 @@ def ext_rows(acc: "ExternalAccount", prefix: str, width: int, label_w: int, *, p
         if w.used_pct is None:
             text.append(f"{label} ", style=palette.muted)
             text.append(bar_cells(None, bar_w, palette=palette))
-            text.append(f"  {w.note or 'unavailable'}", style=palette.muted)
+            note = w.note or "unavailable"
+            reset_text = ""
+            if w.resets_at:
+                raw = {"resets_at": w.resets_at}
+                now = time.time()
+                if oauth.window_reset_passed(raw, now):
+                    ago, ago_full = _passed_reset_parts(raw, now)
+                    fits = 4 + label_w + 1 + bar_w + 2 + len(note) + 2 + len(ago_full) <= width
+                    reset_text = ago_full if fits else ago
+                else:
+                    reset, reset_full = _reset_parts(raw, now)
+                    if reset:
+                        fits = bool(reset_full and 4 + label_w + 1 + bar_w + 2 + len(note) + 2 + len(reset_full) <= width)
+                        reset_text = reset_full if fits else reset
+            elif w.resets:
+                reset_text = f"resets {w.resets}"
+            tail = f"{note}  {reset_text}" if reset_text else note
+            text.append(f"  {tail}", style=palette.muted)
         elif w.resets_at and oauth.window_reset_passed({"resets_at": w.resets_at}):
             # The reading describes a window that has ended: no figure, when it ended (as Claude rows do).
             ago, ago_full = _passed_reset_parts({"resets_at": w.resets_at}, time.time())

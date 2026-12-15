@@ -101,6 +101,13 @@ def test_diverged_model_limits_preserve_labels_and_dedupe_duplicates():
                         "status": "exhausted",
                     },
                     {
+                        "id": "gemini-4-ultra:tokens",
+                        "label": "Ultra",
+                        "window": {"resetsAt": 1796965000000},
+                        "amount": {},
+                        "status": "exhausted",
+                    },
+                    {
                         "id": "gemini-4-flash:tokens",
                         "window": {"resetsAt": 1796970000000},
                         "amount": {"usedFraction": 0.25},
@@ -117,7 +124,8 @@ def test_diverged_model_limits_preserve_labels_and_dedupe_duplicates():
     assert row.account == "10270002"
     assert [(w.name, w.remaining_pct, w.disabled) for w in row.windows] == [
         ("Neon", 80.0, False),
-        ("Pro", 0.0, True),
+        ("Pro", 0.0, False),
+        ("Ultra", None, True),
         ("gemini-4-flash:tokens", 75.0, False),
     ]
 
@@ -738,3 +746,124 @@ def test_session_jsonl_fallback_429_and_per_account_cycle_spend(tmp_path):
     a, b = google_ultra.parse_google_ultra_usage(payload, now=now, activity=activity, spend=spend)
     assert a.windows[0].note == "no Google meter · last ok 16:30 KST (~$9.2 · 1 req)"
     assert b.windows[0].note == "third-party monthly 429 (14:30 KST · ~$218 · 1 req)"
+
+def test_pooled_monthly_exhausted_renders_100_pct_and_surfaces_stale_omp_blocks(tmp_path, monkeypatch):
+    from claude_swap.tui import widgets
+
+    now = datetime.fromisoformat("2026-12-15T20:03:00+09:00")
+    reset_ms = int(datetime.fromisoformat("2027-01-01T17:00:00+09:00").timestamp() * 1000)
+
+    agent = tmp_path / ".omp" / "agent"
+    agent.mkdir(parents=True)
+    db = sqlite3.connect(agent / "agent.db")
+    db.executescript(f"""
+        CREATE TABLE auth_credentials(id, provider, identity_key);
+        CREATE TABLE auth_credential_blocks(credential_id, provider_key, block_scope, blocked_until_ms);
+        INSERT INTO auth_credentials VALUES(1, 'google-ai-ultra', 'account:111');
+        INSERT INTO auth_credentials VALUES(2, 'google-ai-ultra', 'account:222');
+        INSERT INTO auth_credentials VALUES(3, 'google-ai-ultra', 'account:333');
+        INSERT INTO auth_credential_blocks VALUES(1, 'google-ai-ultra:oauth', '', {reset_ms});
+        INSERT INTO auth_credential_blocks VALUES(2, 'google-ai-ultra:oauth', '', {reset_ms});
+    """)
+    db.close()
+
+    payload = {
+        "generatedAt": int(now.timestamp() * 1000),
+        "reports": [
+            {
+                "provider": "google-ai-ultra",
+                "fetchedAt": int(now.timestamp() * 1000),
+                "limits": [{
+                    "id": "monthly",
+                    "label": "Monthly allowance",
+                    "window": {"id": "monthly", "label": "Monthly", "resetsAt": reset_ms},
+                    "amount": {"used": 100, "limit": 100, "remaining": 0, "usedFraction": 1, "remainingFraction": 0},
+                    "status": "exhausted",
+                }],
+                "metadata": {"accountId": "111", "email": "spent@example.com"},
+            },
+            {
+                "provider": "google-ai-ultra",
+                "fetchedAt": int(now.timestamp() * 1000),
+                "limits": [{
+                    "id": "monthly",
+                    "label": "Monthly allowance",
+                    "window": {"id": "monthly", "label": "Monthly", "resetsAt": reset_ms},
+                    "amount": {"used": 0, "limit": 100, "remaining": 100, "usedFraction": 0, "remainingFraction": 1},
+                    "status": "ok",
+                }],
+                "metadata": {"accountId": "222", "email": "staleblock@example.com"},
+            },
+            {
+                "provider": "google-ai-ultra",
+                "fetchedAt": int(now.timestamp() * 1000),
+                "limits": [{
+                    "id": "monthly",
+                    "label": "Monthly allowance",
+                    "window": {"id": "monthly", "label": "Monthly", "resetsAt": reset_ms},
+                    "amount": {"used": 0, "limit": 100, "remaining": 100, "usedFraction": 0, "remainingFraction": 1},
+                    "status": "ok",
+                }],
+                "metadata": {"accountId": "333", "email": "fresh@example.com"},
+            },
+        ],
+        "accountsWithoutUsage": [],
+        "disabledCredentials": [],
+    }
+
+    deadlines = google_ultra._blocked_login_deadlines(agent, now)
+    assert set(deadlines) == {"account:111", "account:222"}
+
+    spent, stale_block, fresh = google_ultra.parse_google_ultra_usage(payload, now=now, blocked=deadlines)
+
+    assert spent.status == "ok" and spent.error is None
+    assert [(w.name, w.remaining_pct, w.disabled) for w in spent.windows] == [("Monthly", 0.0, False)]
+    assert common.quota_cells(spent.windows[0], now)[0].endswith("  0.0%")
+
+    assert stale_block.status == "blocked"
+    assert stale_block.error == "OMP cooldown until 01-01 17:00 KST"
+    assert stale_block.retry_at is None
+    assert [(w.name, w.remaining_pct, w.disabled, w.note) for w in stale_block.windows] == [
+        ("Monthly", 100.0, False, "OMP cooldown")
+    ]
+
+    assert fresh.status == "ok" and fresh.error is None
+    assert [(w.name, w.remaining_pct, w.disabled, w.note) for w in fresh.windows] == [
+        ("Monthly", 100.0, False, None)
+    ]
+
+    monkeypatch.setattr(external, "get_backup_root", lambda: tmp_path)
+    monkeypatch.setattr(quota, "collect_quota", lambda *_a, **_kw: [spent, stale_block, fresh])
+    ultra = next(s for s in external.BUILTIN if s.name == google_ultra.PROVIDER)
+    ext_spent, ext_stale, ext_fresh = external.fetch(ultra, force=True)
+
+    assert widgets.ext_label_width(ext_spent, ultra.label) == len("Ultra Monthly")
+    spent_card = widgets.external_card_text(ext_spent, 110, prefix=ultra.label).plain
+    assert "Ultra Monthly " in spent_card
+    assert "100%" in spent_card and "(!)" in spent_card and "resets " in spent_card
+    assert "blocked" not in spent_card
+
+    stale_card = widgets.external_card_text(ext_stale, 110, prefix=ultra.label).plain
+    assert "OMP cooldown until 01-01 17:00 KST" in stale_card
+    assert "0%" in stale_card and "OMP cooldown" in stale_card
+
+    fresh_card = widgets.external_card_text(ext_fresh, 110, prefix=ultra.label).plain
+    assert "Ultra Monthly " in fresh_card and "0%" in fresh_card and "⚠" not in fresh_card
+
+
+def test_disabled_window_with_reset_keeps_reset_time_in_watch():
+    from datetime import timedelta, timezone
+    from claude_swap.tui import widgets
+
+    ahead = (datetime.now(timezone.utc) + timedelta(days=5, hours=3)).isoformat(timespec="seconds")
+    acc = external.ExternalAccount(
+        "google-ai-ultra",
+        "paused@example.com",
+        product="Ultra",
+        windows=(external.ExternalWindow("Monthly", None, ahead, note="blocked"),),
+    )
+    rendered = widgets.external_card_text(acc, 110, prefix="Ultra").plain
+    assert "Ultra Monthly" in rendered
+    assert "blocked" in rendered
+    assert "resets 5d" in rendered
+
