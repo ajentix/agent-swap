@@ -357,7 +357,9 @@ def test_top_level_antigravity_alias_and_cross_provider_hint(monkeypatch, tmp_pa
     monkeypatch.setattr(
         main_cli.ClaudeAccountSwitcher,
         "remove_account",
-        lambda self, ident: (_ for _ in ()).throw(AccountNotFoundError(f"No account found with identifier: {ident}")),
+        lambda self, ident, assume_yes=False: (_ for _ in ()).throw(
+            AccountNotFoundError(f"No account found with identifier: {ident}")
+        ),
     )
     monkeypatch.setattr(sys, "argv", ["cswap", "remove", "only-agy@example.com"])
     with pytest.raises(SystemExit) as excinfo:
