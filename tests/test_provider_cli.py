@@ -549,6 +549,7 @@ async def test_auto_screen_threshold_adjust_updates_companion(monkeypatch, tmp_p
     class StubEngine:
         def __init__(self, switcher, settings, on_event, *, dry_run=True):
             self.dry_run = dry_run
+            self.demoted_from_live = False
             self.threshold = settings.threshold
 
         def run_loop(self):

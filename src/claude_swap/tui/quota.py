@@ -303,7 +303,15 @@ class QuotaScreen(Screen):
             return
         if row.provider == "claude":
             if row.number:
-                self.app.confirm_remove(row.number, row.account)
+                snap = self.app.snapshot
+                acc = next(
+                    (a for a in (snap.accounts if snap else ()) if a.number == row.number),
+                    None,
+                )
+                if acc is not None:
+                    self.app.confirm_remove(acc)
+                else:
+                    self.notify("Claude account list is still loading. Try again in a moment.", severity="warning")
             return
         if row.provider not in SWITCHERS:
             self.notify("Removal is unavailable for this provider", severity="warning")

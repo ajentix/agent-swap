@@ -29,7 +29,7 @@ from textual.widgets import Footer, ListView, Static
 
 from claude_swap import external
 from claude_swap.exceptions import LockError
-from claude_swap.models import AccountsSnapshot
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.tui.modals import ChoiceModal, ConfirmModal
 from claude_swap.tui.widgets import (
     AccountCard, AccountItem, AccountsPanel, ExternalHeader, ExternalItem, ExternalRow, MenuItem,
@@ -41,7 +41,8 @@ if TYPE_CHECKING:
 
 FLASH_S = 1.5  # how long a just-refreshed row stays highlighted
 
-MenuEntries = list[tuple[str, str]]  # (label, action_id)
+# (label, action_id), plus the account a remove line was drawn from
+MenuEntries = list[tuple[str, str] | tuple[str, str, AccountSnapshot]]
 
 _BACK = ("← back", "back")
 
@@ -138,6 +139,7 @@ class DashboardScreen(Screen):
                 f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
                 + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
                 f"remove:{acc.number}",
+                acc,
             )
             for acc in (snap.accounts if snap else ())
         ]
@@ -193,17 +195,19 @@ class DashboardScreen(Screen):
         menu = self.query_one("#menu", ListView)
         await menu.clear()
         await menu.extend(
-            MenuItem(label, action_id, muted=(action_id == "back"))
-            for label, action_id in entries
+            MenuItem(label, action_id, *row, muted=(action_id == "back"))
+            for label, action_id, *row in entries
         )
         menu.index = 0
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
         if isinstance(item, MenuItem):
-            await self._dispatch(item.action_id)
+            await self._dispatch(item.action_id, item.account)
 
-    async def _dispatch(self, action_id: str) -> None:
+    async def _dispatch(
+        self, action_id: str, account: AccountSnapshot | None = None
+    ) -> None:
         app = self.app
         actions: dict[str, Callable[[], None]] = {
             "switch": self.action_open_switch,
@@ -222,13 +226,7 @@ class DashboardScreen(Screen):
         elif action_id == "remove-menu":
             await self._push_menu("remove account", self._remove_entries())
         elif action_id.startswith("remove:"):
-            number = action_id.split(":", 1)[1]
-            snap = app.snapshot
-            email = next(
-                (a.email for a in (snap.accounts if snap else ()) if a.number == number),
-                "?",
-            )
-            app.confirm_remove(number, email)
+            app.confirm_remove(account)
         elif action_id.startswith("provider-add:"):
             provider = action_id.split(":", 1)[1]
             self.run_worker(
@@ -928,7 +926,7 @@ class WatchScreen(AccountListScreen):
             return
         item = self.query_one("#accounts", ListView).highlighted_child
         if isinstance(item, AccountItem):
-            self.app.confirm_remove(item.number, item.email)
+            self.app.confirm_remove(item.query_one(AccountCard)._acc)
             self._set_selecting(False)
             return
         if isinstance(item, ExternalItem):

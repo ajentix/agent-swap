@@ -275,6 +275,39 @@ class TestSwapAccounts:
         # Clean rollback: no staged copies left behind either.
         assert not list(switcher.credentials_dir.glob(".swap-staging-*"))
 
+    def _same_email_slots(self, switcher, data) -> str:
+        """Two slots sharing one email, each with a marked session profile."""
+        self._write(switcher, data)
+        email = "user@example.com"
+        switcher._write_account_credentials("1", email, "creds-org")
+        switcher._write_account_credentials("2", email, "creds-personal")
+        for num in ("1", "2"):
+            profile = switcher._session_dir(num, email)
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile / "marker").write_text(f"SLOT-{num}-HISTORY")
+        return email
+
+    def _marker(self, switcher, num: str, email: str) -> str:
+        return (switcher._session_dir(num, email) / "marker").read_text()
+
+    def test_swap_aborted_in_staging_touches_neither_slot(
+        self, temp_home: Path, sample_sequence_data_with_org: dict
+    ):
+        """Staging can fail with nothing to roll back: no profile has moved,
+        and each key still holds its own slot's login.
+        """
+        switcher = ClaudeAccountSwitcher()
+        email = self._same_email_slots(switcher, sample_sequence_data_with_org)
+
+        # A leftover staging file is what makes staging refuse.
+        (switcher.credentials_dir / ".swap-staging-creds-1.json").write_text("{}")
+
+        with pytest.raises(ConfigError):
+            switcher.swap_accounts("1", "2")
+
+        assert self._marker(switcher, "1", email) == "SLOT-1-HISTORY"
+        assert self._marker(switcher, "2", email) == "SLOT-2-HISTORY"
+
     def test_write_json_publishes_only_after_chmod(
         self, temp_home: Path, sample_sequence_data: dict
     ):
@@ -905,9 +938,10 @@ class TestSwapAdoptsSessionCredentials:
             profile=_creds("fresh-2", 9999999999999),
         )
 
-        with pytest.raises(SessionError, match="could not be adopted"):
+        with pytest.raises(SessionError, match="could not be adopted") as raised:
             switcher.swap_accounts("1", "2")
 
+        assert "cswap login 1" in str(raised.value)
         data = switcher._get_sequence_data()
         assert data["accounts"]["1"]["email"] == "account1@example.com"
         assert data["accounts"]["2"]["email"] == "account2@example.com"
